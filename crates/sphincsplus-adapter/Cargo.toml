@@ -1,0 +1,10 @@
+[package]
+name = "sphincsplus-adapter"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc = "1"

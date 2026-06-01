@@ -243,7 +243,7 @@ Expanding the node layer before the amount-commitment representation and state h
 ## 4. Assumptions That Are Safe to Freeze Early
 
 - participants are tracked in fixed-length collections
-- signatures use ECDSA/secp256k1
+- signatures use Poseidon SPHINCS+-128s
 - transfer amounts are known only to sender and receiver
 - the MVP is single-asset
 - partially signed states are discarded

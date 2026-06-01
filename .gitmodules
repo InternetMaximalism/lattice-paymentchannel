@@ -1,0 +1,4 @@
+[submodule "third_party/sphincsplus"]
+	path = third_party/sphincsplus
+	url = https://github.com/leohio/sphincsplus
+	branch = codex/request-review-for-poseidon-backend-branch

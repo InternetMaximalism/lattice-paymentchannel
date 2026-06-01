@@ -153,12 +153,12 @@ ChannelParams {
 ```text
 Participant {
   index: u16,
-  signing_key: address,
+  signing_key: bytes32,
   withdraw_key: address,
 }
 ```
 
-The MVP allows `signing_key` and `withdraw_key` to differ so that state signing authority and withdraw destination can be separated.
+`signing_key` is the Poseidon SPHINCS+ public key for channel-state signatures. The MVP allows `signing_key` and `withdraw_key` to differ so that state signing authority and withdraw destination can be separated.
 
 ### 6.3 ParticipantLeaf
 
@@ -415,7 +415,7 @@ On success:
 
 ## 10. Signature Format
 
-State signatures use an EIP-712-style typed hash.
+State signatures use the current typed `state_signing_hash` message format, hashed with Keccak256 and then signed as a detached message by Poseidon SPHINCS+.
 
 The signed payload should include at least:
 
@@ -425,7 +425,7 @@ The signed payload should include at least:
 - `participant_root`
 - `transition_meta_hash`
 
-The MVP assumes individual ECDSA/secp256k1 signatures. Aggregated signatures such as BLS can be explored later.
+The current implementation assumes individual Poseidon SPHINCS+-128s signatures. Aggregated signatures can be explored later if close-time signature verification cost becomes a bottleneck.
 
 ## 11. Security Conditions
 

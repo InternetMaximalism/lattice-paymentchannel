@@ -1,0 +1,9 @@
+[package]
+name = "channel-signature"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+channel-types.workspace = true
+sphincsplus-adapter.workspace = true
+thiserror.workspace = true

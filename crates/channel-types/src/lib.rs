@@ -2,6 +2,7 @@ use sha3::{Digest, Keccak256};
 
 pub type Hash32 = [u8; 32];
 pub type Address20 = [u8; 20];
+pub type SigningPublicKey = [u8; 32];
 pub type LatticeCommitment = [u64; sis_amount_stark::params::M];
 pub type LatticeRandomness = [i64; sis_amount_stark::params::N];
 
@@ -20,7 +21,7 @@ pub struct ChannelParams {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Participant {
     pub index: u16,
-    pub signing_key: Address20,
+    pub signing_key: SigningPublicKey,
     pub withdraw_key: Address20,
 }
 
