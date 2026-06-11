@@ -81,8 +81,9 @@ pub struct SignedState {
 }
 
 /// The sender's half of a transfer: the encrypted amount, the sender's
-/// re-encrypted post-transfer balance, and one batched STARK proof showing
-/// both are well-formed encryptions of values in `[0, bound)`.
+/// re-encrypted post-transfer balance, and one transfer STARK proving that
+/// all three ciphertexts (previous leaf, amount, new leaf) are well-formed
+/// and that `sender_before = sender_after + delta` as n-bit integers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferProposal {
     pub channel_id: Hash32,
@@ -92,14 +93,15 @@ pub struct TransferProposal {
     pub receiver_index: u16,
     pub amount_ciphertext: BalanceCiphertext,
     pub sender_after_ciphertext: BalanceCiphertext,
-    /// Batched encryption-plus-range proof for
-    /// `[amount_ciphertext, sender_after_ciphertext]`.
-    pub sender_proof: Vec<u8>,
+    /// Transfer proof for
+    /// `(prev sender leaf, amount_ciphertext, sender_after_ciphertext)`.
+    pub sender_transfer_proof: Vec<u8>,
     pub proof_format_version: u32,
 }
 
 /// The completed update: the receiver verified the amount through the
-/// witness share and contributed their own re-encrypted balance and proof.
+/// witness share and contributed their own re-encrypted balance together
+/// with a second transfer proof (`receiver_after = receiver_before + delta`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateProposalBundle {
     pub channel_id: Hash32,
@@ -108,11 +110,12 @@ pub struct UpdateProposalBundle {
     pub sender_index: u16,
     pub receiver_index: u16,
     pub amount_ciphertext: BalanceCiphertext,
-    /// Batched encryption-plus-range proof for
-    /// `[amount_ciphertext, sender_after_ciphertext]`.
-    pub sender_proof: Vec<u8>,
-    /// Encryption-plus-range proof for the receiver's new balance ciphertext.
-    pub receiver_proof: Vec<u8>,
+    /// Transfer proof binding the previous sender leaf, the amount
+    /// ciphertext and the new sender leaf: `before = after + delta`.
+    pub sender_transfer_proof: Vec<u8>,
+    /// Transfer proof binding the new receiver leaf, the amount ciphertext
+    /// and the previous receiver leaf: `new = old + delta`.
+    pub receiver_transfer_proof: Vec<u8>,
     pub next_participants: Vec<ParticipantLeaf>,
     pub proof_format_version: u32,
 }
@@ -208,11 +211,11 @@ pub fn transition_meta_hash(bundle: &UpdateProposalBundle) -> Hash32 {
             + 2
             + 8
             + 8 * bundle.amount_ciphertext.ring_dimension()
-            + bundle.sender_proof.len()
-            + bundle.receiver_proof.len()
+            + bundle.sender_transfer_proof.len()
+            + bundle.receiver_transfer_proof.len()
             + 4,
     );
-    bytes.extend_from_slice(b"mpc:transition-meta:v2");
+    bytes.extend_from_slice(b"mpc:transition-meta:v3");
     bytes.extend_from_slice(&bundle.channel_id);
     bytes.extend_from_slice(&bundle.next_version.to_be_bytes());
     bytes.extend_from_slice(&bundle.prev_state_hash);
@@ -220,10 +223,10 @@ pub fn transition_meta_hash(bundle: &UpdateProposalBundle) -> Hash32 {
     bytes.extend_from_slice(&bundle.receiver_index.to_be_bytes());
     extend_with_ciphertext(&mut bytes, &bundle.amount_ciphertext);
     bytes.extend_from_slice(&bundle.proof_format_version.to_be_bytes());
-    bytes.extend_from_slice(&(bundle.sender_proof.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(&bundle.sender_proof);
-    bytes.extend_from_slice(&(bundle.receiver_proof.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(&bundle.receiver_proof);
+    bytes.extend_from_slice(&(bundle.sender_transfer_proof.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&bundle.sender_transfer_proof);
+    bytes.extend_from_slice(&(bundle.receiver_transfer_proof.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&bundle.receiver_transfer_proof);
     hash_bytes(&bytes)
 }
 
@@ -333,18 +336,18 @@ mod tests {
             sender_index: 0,
             receiver_index: 1,
             amount_ciphertext: ciphertext(11),
-            sender_proof: vec![9, 9],
-            receiver_proof: vec![8, 8, 8],
+            sender_transfer_proof: vec![9, 9],
+            receiver_transfer_proof: vec![8, 8, 8],
             next_participants: vec![leaf(0, 10), leaf(1, 20)],
-            proof_format_version: 3,
+            proof_format_version: 4,
         };
         let mut changed = base.clone();
         changed.amount_ciphertext.c1[0] ^= 1;
         assert_ne!(transition_meta_hash(&base), transition_meta_hash(&changed));
 
         let mut moved_byte = base.clone();
-        moved_byte.sender_proof = vec![9, 9, 8];
-        moved_byte.receiver_proof = vec![8, 8];
+        moved_byte.sender_transfer_proof = vec![9, 9, 8];
+        moved_byte.receiver_transfer_proof = vec![8, 8];
         assert_ne!(
             transition_meta_hash(&base),
             transition_meta_hash(&moved_byte)

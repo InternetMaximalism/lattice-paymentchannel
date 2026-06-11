@@ -1,24 +1,26 @@
 //! Off-chain state transitions for Regev-encrypted balances.
 //!
-//! A transfer is a two-phase exchange:
+//! A payment is a two-phase exchange producing two transfer proofs that any
+//! third party can check against the previous signed state:
 //!
-//! 1. **Propose (sender).** The sender encrypts the transfer amount and
-//!    their own post-transfer balance, proves both well-formed and in range
-//!    with one batched STARK, and hands the receiver a witness share that
-//!    opens the amount ciphertext.
-//! 2. **Accept (receiver).** The receiver re-encrypts the amount from the
-//!    share to confirm it matches the published ciphertext, verifies the
-//!    sender's proof, encrypts their own new balance with its proof, and
-//!    completes the update bundle.
+//! 1. **Propose (sender).** The sender encrypts the amount and their own
+//!    post-transfer balance, then proves the triple
+//!    `(prev sender leaf, amount, new sender leaf)` with one transfer STARK:
+//!    all three are well-formed encryptions and
+//!    `before = after + delta` as n-bit integers (no underflow possible).
+//!    The receiver additionally gets a witness share opening the amount
+//!    ciphertext.
+//! 2. **Accept (receiver).** The receiver rebuilds the amount ciphertext
+//!    from the share (confirming `delta`), encrypts their own new balance,
+//!    and proves the triple `(new receiver leaf, amount, prev receiver
+//!    leaf)` — i.e. `new = old + delta` — completing the update bundle.
 //!
-//! Any participant can then run [`verify_update_bundle`]: it checks that
-//! exactly the sender and receiver leaves changed and that every new
-//! ciphertext is a proven encryption of a value in `[0, bound)`. Because the
-//! bit-encoded ciphertexts are not value-homomorphic, third parties cannot
-//! recompute `after = before ± delta` themselves; conservation is attested
-//! by the sender and receiver signatures (both are required signers for the
-//! transition) and re-checked on-chain by the total-balance verifier at
-//! close.
+//! [`verify_update_bundle`] then gives **third-party conservation**: both
+//! proofs bind to the previous state's leaves and to one shared amount
+//! ciphertext, so the sender lost exactly what the receiver gained, no leaf
+//! went negative, and every other leaf is unchanged. No range proofs or
+//! balance caps are needed; the ripple-carry constraint is exact over the
+//! integers.
 
 use channel_types::{
     OffchainState, ParticipantLeaf, ReceiverWitnessShare, TransferProposal, UpdateProposalBundle,
@@ -28,12 +30,12 @@ use rand::Rng;
 use regev_adapter::{
     HiddenAmountWitness, PreparedChannelSystem, RegevAdapterError,
     apply_amount_to_receiver_balance, apply_amount_to_sender_balance, encrypt_amount,
-    prove_amounts, verify_amounts_proof, verify_witness_matches_ciphertext,
-    witness_share_ciphertext,
+    prove_transfer, verify_transfer_proof, verify_witness_matches_ciphertext,
+    witness_share_to_witness,
 };
 use thiserror::Error;
 
-pub const PROOF_FORMAT_VERSION: u32 = 3;
+pub const PROOF_FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum ChannelStateError {
@@ -57,9 +59,9 @@ pub enum ChannelStateError {
     UnexpectedParticipantMetadata(u16),
     #[error("unchanged participant ciphertext changed for index {0}")]
     UnexpectedUnchangedCiphertext(u16),
-    #[error("sender proof rejected")]
+    #[error("sender transfer proof rejected")]
     SenderProofRejected,
-    #[error("receiver proof rejected")]
+    #[error("receiver transfer proof rejected")]
     ReceiverProofRejected,
     #[error("receiver witness share mismatch")]
     ReceiverWitnessShareMismatch,
@@ -71,7 +73,7 @@ pub struct SenderTransferArtifacts {
     pub proposal: TransferProposal,
     pub receiver_share: ReceiverWitnessShare,
     /// The opening of the sender's new balance ciphertext; the sender keeps
-    /// this private for their next transfer.
+    /// this private — it is the `before` witness of their next transfer.
     pub sender_after_witness: HiddenAmountWitness,
 }
 
@@ -109,22 +111,20 @@ pub fn propose_transfer_update<R: Rng>(
     let sender_pos = participant_position(&prev_state.participants, sender_index)?;
     participant_position(&prev_state.participants, receiver_index)?;
 
-    verify_witness_matches_ciphertext(
-        system,
-        sender_before_witness,
-        &prev_state.participants[sender_pos].balance_ciphertext,
-    )?;
+    let sender_before_ciphertext = &prev_state.participants[sender_pos].balance_ciphertext;
+    verify_witness_matches_ciphertext(system, sender_before_witness, sender_before_ciphertext)?;
     let sender_after_amount = apply_amount_to_sender_balance(sender_before_witness.amount, delta)?;
 
     let (amount_ciphertext, amount_witness) = encrypt_amount(rng, system, delta)?;
     let (sender_after_ciphertext, sender_after_witness) =
         encrypt_amount(rng, system, sender_after_amount)?;
-    let sender_proof = prove_amounts(
+    // prev leaf = new leaf + delta: conservation and no-underflow, publicly
+    // verifiable against the signed previous state.
+    let sender_transfer_proof = prove_transfer(
         system,
-        &[
-            (&amount_ciphertext, &amount_witness),
-            (&sender_after_ciphertext, &sender_after_witness),
-        ],
+        (sender_before_ciphertext, sender_before_witness),
+        (&amount_ciphertext, &amount_witness),
+        (&sender_after_ciphertext, &sender_after_witness),
     )?;
 
     let next_version = prev_state.version + 1;
@@ -136,7 +136,7 @@ pub fn propose_transfer_update<R: Rng>(
         receiver_index,
         amount_ciphertext,
         sender_after_ciphertext,
-        sender_proof,
+        sender_transfer_proof,
         proof_format_version: PROOF_FORMAT_VERSION,
     };
     let receiver_share = ReceiverWitnessShare {
@@ -192,36 +192,37 @@ pub fn accept_transfer_update<R: Rng>(
         return Err(ChannelStateError::ReceiverWitnessShareMismatch);
     }
 
-    // The share must open exactly the published amount ciphertext.
-    if witness_share_ciphertext(system, share)? != proposal.amount_ciphertext {
+    // The share must open exactly the published amount ciphertext; the
+    // rebuilt witness then feeds the receiver's own transfer proof.
+    let (share_ciphertext, amount_witness) = witness_share_to_witness(system, share)?;
+    if share_ciphertext != proposal.amount_ciphertext {
         return Err(ChannelStateError::ReceiverWitnessShareMismatch);
     }
 
-    verify_amounts_proof(
+    let sender_pos = participant_position(&prev_state.participants, proposal.sender_index)?;
+    let receiver_pos = participant_position(&prev_state.participants, proposal.receiver_index)?;
+    verify_transfer_proof(
         system,
-        &[
-            &proposal.amount_ciphertext,
-            &proposal.sender_after_ciphertext,
-        ],
-        &proposal.sender_proof,
+        &prev_state.participants[sender_pos].balance_ciphertext,
+        &proposal.amount_ciphertext,
+        &proposal.sender_after_ciphertext,
+        &proposal.sender_transfer_proof,
     )
     .map_err(|_| ChannelStateError::SenderProofRejected)?;
 
-    let sender_pos = participant_position(&prev_state.participants, proposal.sender_index)?;
-    let receiver_pos = participant_position(&prev_state.participants, proposal.receiver_index)?;
-    verify_witness_matches_ciphertext(
-        system,
-        receiver_before_witness,
-        &prev_state.participants[receiver_pos].balance_ciphertext,
-    )?;
-
+    let receiver_before_ciphertext = &prev_state.participants[receiver_pos].balance_ciphertext;
+    verify_witness_matches_ciphertext(system, receiver_before_witness, receiver_before_ciphertext)?;
     let receiver_after_amount =
-        apply_amount_to_receiver_balance(system, receiver_before_witness.amount, share.delta)?;
+        apply_amount_to_receiver_balance(receiver_before_witness.amount, share.delta)?;
     let (receiver_after_ciphertext, receiver_after_witness) =
         encrypt_amount(rng, system, receiver_after_amount)?;
-    let receiver_proof = prove_amounts(
+    // new leaf = old leaf + delta, with the roles (before := new, after :=
+    // old) so the same conservation AIR proves the receiver-side addition.
+    let receiver_transfer_proof = prove_transfer(
         system,
-        &[(&receiver_after_ciphertext, &receiver_after_witness)],
+        (&receiver_after_ciphertext, &receiver_after_witness),
+        (&proposal.amount_ciphertext, &amount_witness),
+        (receiver_before_ciphertext, receiver_before_witness),
     )?;
 
     let mut next_participants = Vec::with_capacity(prev_state.participants.len());
@@ -243,8 +244,8 @@ pub fn accept_transfer_update<R: Rng>(
         sender_index: proposal.sender_index,
         receiver_index: proposal.receiver_index,
         amount_ciphertext: proposal.amount_ciphertext.clone(),
-        sender_proof: proposal.sender_proof.clone(),
-        receiver_proof,
+        sender_transfer_proof: proposal.sender_transfer_proof.clone(),
+        receiver_transfer_proof,
         next_participants,
         proof_format_version: PROOF_FORMAT_VERSION,
     };
@@ -263,7 +264,11 @@ pub fn accept_transfer_update<R: Rng>(
     })
 }
 
-/// Validation every participant runs before signing the next state.
+/// Validation every participant runs before signing the next state. Both
+/// transfer proofs are checked against the previous signed state's leaves
+/// and the shared amount ciphertext, so conservation
+/// (`sender loses delta, receiver gains delta, nothing else moves`) is
+/// third-party verifiable.
 pub fn verify_update_bundle(
     system: &PreparedChannelSystem,
     prev_state: &OffchainState,
@@ -317,23 +322,23 @@ pub fn verify_update_bundle(
         }
     }
 
-    // The sender proof binds the amount ciphertext and the sender's new
-    // balance ciphertext: both well-formed encryptions of values in
-    // [0, bound). The non-negative range rules out overdraft encodings.
-    verify_amounts_proof(
+    // Sender side: prev leaf = new leaf + delta.
+    verify_transfer_proof(
         system,
-        &[
-            &bundle.amount_ciphertext,
-            &bundle.next_participants[sender_pos].balance_ciphertext,
-        ],
-        &bundle.sender_proof,
+        &prev_state.participants[sender_pos].balance_ciphertext,
+        &bundle.amount_ciphertext,
+        &bundle.next_participants[sender_pos].balance_ciphertext,
+        &bundle.sender_transfer_proof,
     )
     .map_err(|_| ChannelStateError::SenderProofRejected)?;
 
-    verify_amounts_proof(
+    // Receiver side: new leaf = prev leaf + delta (same amount ciphertext).
+    verify_transfer_proof(
         system,
-        &[&bundle.next_participants[receiver_pos].balance_ciphertext],
-        &bundle.receiver_proof,
+        &bundle.next_participants[receiver_pos].balance_ciphertext,
+        &bundle.amount_ciphertext,
+        &prev_state.participants[receiver_pos].balance_ciphertext,
+        &bundle.receiver_transfer_proof,
     )
     .map_err(|_| ChannelStateError::ReceiverProofRejected)?;
 
@@ -355,8 +360,6 @@ mod tests {
     use regev_adapter::{SecurityLevel, generate_channel_encryption_key, prepare_channel_system};
 
     const RING_DIMENSION: usize = 128;
-    const VALUE_BITS: usize = 16;
-    const BOUND: u64 = 50_000;
     const CHANNEL_ID: Hash32 = [7_u8; 32];
 
     struct Fixture {
@@ -370,9 +373,7 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(42);
         let (encryption_key, _) =
             generate_channel_encryption_key(&mut rng, RING_DIMENSION).expect("keygen");
-        let system =
-            prepare_channel_system(&encryption_key, VALUE_BITS, BOUND, SecurityLevel::Test)
-                .expect("prepare");
+        let system = prepare_channel_system(&encryption_key, SecurityLevel::Test).expect("prepare");
 
         let mut participants = Vec::new();
         let mut witnesses = Vec::new();
@@ -452,6 +453,61 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_transfers_chain_witnesses() {
+        // The sender's retained witness from hop 1 proves hop 2.
+        let mut fx = fixture(&[500, 100]);
+
+        let hop1 = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
+            0,
+            1,
+            &fx.witnesses[0],
+            25,
+        )
+        .expect("hop1 proposal");
+        let hop1_accept = accept_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
+            &hop1.proposal,
+            &hop1.receiver_share,
+            &fx.witnesses[1],
+        )
+        .expect("hop1 acceptance");
+        let state1 = verify_update_bundle(&fx.system, &fx.prev_state, &hop1_accept.bundle)
+            .expect("hop1 verifies");
+
+        // Hop 2: previous receiver pays back 60 using their hop-1 witness.
+        let hop2 = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &state1,
+            1,
+            0,
+            &hop1_accept.receiver_after_witness,
+            60,
+        )
+        .expect("hop2 proposal");
+        let hop2_accept = accept_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &state1,
+            &hop2.proposal,
+            &hop2.receiver_share,
+            &hop1.sender_after_witness,
+        )
+        .expect("hop2 acceptance");
+        let state2 =
+            verify_update_bundle(&fx.system, &state1, &hop2_accept.bundle).expect("hop2 verifies");
+
+        assert_eq!(state2.version, 2);
+        assert_eq!(hop2.sender_after_witness.amount, 65);
+        assert_eq!(hop2_accept.receiver_after_witness.amount, 535);
+    }
+
+    #[test]
     fn overdraft_is_rejected_at_proposal() {
         let mut fx = fixture(&[10, 100]);
         assert!(matches!(
@@ -465,35 +521,6 @@ mod tests {
                 20,
             ),
             Err(ChannelStateError::Proof(RegevAdapterError::AmountUnderflow))
-        ));
-    }
-
-    #[test]
-    fn receiver_overflow_beyond_bound_is_rejected() {
-        let mut fx = fixture(&[500, BOUND - 10]);
-        let sender_artifacts = propose_transfer_update(
-            &mut fx.rng,
-            &fx.system,
-            &fx.prev_state,
-            0,
-            1,
-            &fx.witnesses[0],
-            25,
-        )
-        .expect("proposal should be built");
-
-        assert!(matches!(
-            accept_transfer_update(
-                &mut fx.rng,
-                &fx.system,
-                &fx.prev_state,
-                &sender_artifacts.proposal,
-                &sender_artifacts.receiver_share,
-                &fx.witnesses[1],
-            ),
-            Err(ChannelStateError::Proof(
-                RegevAdapterError::AmountOutOfRange { .. }
-            ))
         ));
     }
 
@@ -542,8 +569,8 @@ mod tests {
         .expect("proposal should be built");
 
         let mut tampered = sender_artifacts.proposal.clone();
-        let last = tampered.sender_proof.len() - 1;
-        tampered.sender_proof[last] ^= 0x01;
+        let last = tampered.sender_transfer_proof.len() - 1;
+        tampered.sender_transfer_proof[last] ^= 0x01;
 
         assert!(matches!(
             accept_transfer_update(
@@ -552,6 +579,64 @@ mod tests {
                 &fx.prev_state,
                 &tampered,
                 &sender_artifacts.receiver_share,
+                &fx.witnesses[1],
+            ),
+            Err(ChannelStateError::SenderProofRejected)
+        ));
+    }
+
+    #[test]
+    fn sender_proof_must_bind_to_the_signed_previous_leaf() {
+        // A malicious sender proves a perfectly self-consistent transfer
+        // (1000 = 975 + 25) — but starting from a fabricated `before`
+        // ciphertext instead of their actual leaf (which holds 500). The
+        // receiver must reject it, because the proof is checked against the
+        // leaf in the signed previous state.
+        let mut fx = fixture(&[500, 100]);
+
+        let (fake_before_ct, fake_before_w) =
+            encrypt_amount(&mut fx.rng, &fx.system, 1_000).expect("encrypt");
+        let (amount_ct, amount_w) = encrypt_amount(&mut fx.rng, &fx.system, 25).expect("encrypt");
+        let (after_ct, after_w) = encrypt_amount(&mut fx.rng, &fx.system, 975).expect("encrypt");
+        let forged_proof = prove_transfer(
+            &fx.system,
+            (&fake_before_ct, &fake_before_w),
+            (&amount_ct, &amount_w),
+            (&after_ct, &after_w),
+        )
+        .expect("forged proof is internally consistent");
+
+        let proposal = TransferProposal {
+            channel_id: CHANNEL_ID,
+            next_version: 1,
+            prev_state_hash: state_signing_hash(&fx.prev_state),
+            sender_index: 0,
+            receiver_index: 1,
+            amount_ciphertext: amount_ct,
+            sender_after_ciphertext: after_ct,
+            sender_transfer_proof: forged_proof,
+            proof_format_version: PROOF_FORMAT_VERSION,
+        };
+        let share = ReceiverWitnessShare {
+            channel_id: CHANNEL_ID,
+            next_version: 1,
+            sender_index: 0,
+            receiver_index: 1,
+            delta: 25,
+            r: amount_w.encryption.r.clone(),
+            e1u: amount_w.encryption.e1u.clone(),
+            e1v: amount_w.encryption.e1v.clone(),
+            e2u: amount_w.encryption.e2u.clone(),
+            e2v: amount_w.encryption.e2v.clone(),
+        };
+
+        assert!(matches!(
+            accept_transfer_update(
+                &mut fx.rng,
+                &fx.system,
+                &fx.prev_state,
+                &proposal,
+                &share,
                 &fx.witnesses[1],
             ),
             Err(ChannelStateError::SenderProofRejected)
@@ -621,7 +706,10 @@ mod tests {
     fn swapped_proofs_are_rejected() {
         let mut fx = fixture(&[500, 100]);
         let mut bundle = accepted_bundle(&mut fx);
-        core::mem::swap(&mut bundle.sender_proof, &mut bundle.receiver_proof);
+        core::mem::swap(
+            &mut bundle.sender_transfer_proof,
+            &mut bundle.receiver_transfer_proof,
+        );
 
         assert!(verify_update_bundle(&fx.system, &fx.prev_state, &bundle).is_err());
     }
