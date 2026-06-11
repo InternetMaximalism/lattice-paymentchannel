@@ -98,7 +98,7 @@ pub fn verify_signed_state(
 #[cfg(test)]
 mod tests {
     use channel_types::{
-        Address20, ChannelParams, LatticeCommitment, Participant, ParticipantLeaf, SignedState,
+        Address20, BalanceCiphertext, ChannelParams, Participant, ParticipantLeaf, SignedState,
         empty_hash, state_with_computed_root,
     };
     use sphincsplus_adapter::{SEED_BYTES, generate_keypair_from_seed};
@@ -109,8 +109,11 @@ mod tests {
         [byte; 32]
     }
 
-    fn zero_commitment() -> LatticeCommitment {
-        core::array::from_fn(|_| 0_u64)
+    fn zero_ciphertext() -> BalanceCiphertext {
+        BalanceCiphertext {
+            c1: vec![0; 8],
+            c2: vec![0; 8],
+        }
     }
 
     fn address20(byte: u8) -> Address20 {
@@ -141,14 +144,14 @@ mod tests {
                     state_version: 1,
                     participant_index: 0,
                     withdraw_key: address20(0),
-                    balance_commitment: zero_commitment(),
+                    balance_ciphertext: zero_ciphertext(),
                 },
                 ParticipantLeaf {
                     channel_id,
                     state_version: 1,
                     participant_index: 1,
                     withdraw_key: address20(1),
-                    balance_commitment: zero_commitment(),
+                    balance_ciphertext: zero_ciphertext(),
                 },
             ],
             hash32(7),

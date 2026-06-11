@@ -1,20 +1,44 @@
+//! Off-chain state transitions for Regev-encrypted balances.
+//!
+//! A transfer is a two-phase exchange:
+//!
+//! 1. **Propose (sender).** The sender encrypts the transfer amount and
+//!    their own post-transfer balance, proves both well-formed and in range
+//!    with one batched STARK, and hands the receiver a witness share that
+//!    opens the amount ciphertext.
+//! 2. **Accept (receiver).** The receiver re-encrypts the amount from the
+//!    share to confirm it matches the published ciphertext, verifies the
+//!    sender's proof, encrypts their own new balance with its proof, and
+//!    completes the update bundle.
+//!
+//! Any participant can then run [`verify_update_bundle`]: it checks that
+//! exactly the sender and receiver leaves changed and that every new
+//! ciphertext is a proven encryption of a value in `[0, bound)`. Because the
+//! bit-encoded ciphertexts are not value-homomorphic, third parties cannot
+//! recompute `after = before ± delta` themselves; conservation is attested
+//! by the sender and receiver signatures (both are required signers for the
+//! transition) and re-checked on-chain by the total-balance verifier at
+//! close.
+
 use channel_types::{
-    LatticeCommitment, OffchainState, ParticipantLeaf, ReceiverWitnessShare, UpdateProposalBundle,
+    OffchainState, ParticipantLeaf, ReceiverWitnessShare, TransferProposal, UpdateProposalBundle,
     state_signing_hash, state_with_computed_root, transition_meta_hash,
 };
-use proof_adapter::{
-    BalanceProof, DualBetaPreparedSystems, HiddenAmountWitness, ProofAdapterError,
-    TransferAmountProof, add_commitments, apply_amount_to_receiver_balance,
-    apply_amount_to_sender_balance, compute_lattice_commitment, prove_balance_opening,
-    prove_transfer_amount, sub_commitments, verify_balance_proof, verify_transfer_amount_proof,
-    verify_witness_matches_commitment,
+use rand::Rng;
+use regev_adapter::{
+    HiddenAmountWitness, PreparedChannelSystem, RegevAdapterError,
+    apply_amount_to_receiver_balance, apply_amount_to_sender_balance, encrypt_amount,
+    prove_amounts, verify_amounts_proof, verify_witness_matches_ciphertext,
+    witness_share_ciphertext,
 };
 use thiserror::Error;
+
+pub const PROOF_FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum ChannelStateError {
     #[error(transparent)]
-    Proof(#[from] ProofAdapterError),
+    Proof(#[from] RegevAdapterError),
     #[error("invalid participant indices")]
     InvalidParticipantIndices,
     #[error("participant not found: {0}")]
@@ -27,28 +51,37 @@ pub enum ChannelStateError {
     PrevStateHashMismatch,
     #[error("participant count mismatch")]
     ParticipantCountMismatch,
+    #[error("unsupported proof format version {0}")]
+    UnsupportedProofFormat(u32),
     #[error("participant metadata changed unexpectedly for index {0}")]
     UnexpectedParticipantMetadata(u16),
-    #[error("unchanged participant commitment changed for index {0}")]
-    UnexpectedUnchangedCommitment(u16),
-    #[error("amount proof commitment mismatch")]
-    AmountProofCommitmentMismatch,
-    #[error("sender commitment mismatch")]
-    SenderCommitmentMismatch,
-    #[error("receiver commitment mismatch")]
-    ReceiverCommitmentMismatch,
-    #[error("sender proof commitment mismatch")]
-    SenderProofCommitmentMismatch,
+    #[error("unchanged participant ciphertext changed for index {0}")]
+    UnexpectedUnchangedCiphertext(u16),
+    #[error("sender proof rejected")]
+    SenderProofRejected,
+    #[error("receiver proof rejected")]
+    ReceiverProofRejected,
     #[error("receiver witness share mismatch")]
     ReceiverWitnessShareMismatch,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferUpdateArtifacts {
+/// Everything the sender produces in phase one.
+#[derive(Clone, Debug)]
+pub struct SenderTransferArtifacts {
+    pub proposal: TransferProposal,
+    pub receiver_share: ReceiverWitnessShare,
+    /// The opening of the sender's new balance ciphertext; the sender keeps
+    /// this private for their next transfer.
+    pub sender_after_witness: HiddenAmountWitness,
+}
+
+/// Everything the receiver produces in phase two.
+#[derive(Clone, Debug)]
+pub struct ReceiverAcceptanceArtifacts {
     pub bundle: UpdateProposalBundle,
     pub next_state: OffchainState,
-    pub receiver_share: ReceiverWitnessShare,
-    pub sender_after_witness: HiddenAmountWitness,
+    /// The opening of the receiver's new balance ciphertext.
+    pub receiver_after_witness: HiddenAmountWitness,
 }
 
 fn participant_position(
@@ -61,74 +94,160 @@ fn participant_position(
         .ok_or(ChannelStateError::ParticipantNotFound(participant_index))
 }
 
-fn build_next_participants(
-    prev_state: &OffchainState,
-    sender_index: u16,
-    receiver_index: u16,
-    amount_commitment: &LatticeCommitment,
-) -> Result<Vec<ParticipantLeaf>, ChannelStateError> {
-    if sender_index == receiver_index {
-        return Err(ChannelStateError::InvalidParticipantIndices);
-    }
-
-    let sender_pos = participant_position(&prev_state.participants, sender_index)?;
-    let receiver_pos = participant_position(&prev_state.participants, receiver_index)?;
-    let next_version = prev_state.version + 1;
-
-    let mut next_participants = Vec::with_capacity(prev_state.participants.len());
-    for (position, prev_leaf) in prev_state.participants.iter().enumerate() {
-        let mut next_leaf = prev_leaf.clone();
-        next_leaf.state_version = next_version;
-        next_leaf.balance_commitment = if position == sender_pos {
-            sub_commitments(&prev_leaf.balance_commitment, amount_commitment)
-        } else if position == receiver_pos {
-            add_commitments(&prev_leaf.balance_commitment, amount_commitment)
-        } else {
-            prev_leaf.balance_commitment
-        };
-        next_participants.push(next_leaf);
-    }
-
-    Ok(next_participants)
-}
-
-pub fn propose_transfer_update(
-    systems: &DualBetaPreparedSystems,
+pub fn propose_transfer_update<R: Rng>(
+    rng: &mut R,
+    system: &PreparedChannelSystem,
     prev_state: &OffchainState,
     sender_index: u16,
     receiver_index: u16,
     sender_before_witness: &HiddenAmountWitness,
-    amount_witness: &HiddenAmountWitness,
-) -> Result<TransferUpdateArtifacts, ChannelStateError> {
+    delta: u64,
+) -> Result<SenderTransferArtifacts, ChannelStateError> {
+    if sender_index == receiver_index {
+        return Err(ChannelStateError::InvalidParticipantIndices);
+    }
     let sender_pos = participant_position(&prev_state.participants, sender_index)?;
-    let sender_before_commitment = prev_state.participants[sender_pos].balance_commitment;
-    verify_witness_matches_commitment(sender_before_witness, &sender_before_commitment)?;
+    participant_position(&prev_state.participants, receiver_index)?;
 
-    let sender_after_witness = apply_amount_to_sender_balance(
+    verify_witness_matches_ciphertext(
+        system,
         sender_before_witness,
-        amount_witness,
-        systems.bounds().balance_randomness_beta,
+        &prev_state.participants[sender_pos].balance_ciphertext,
     )?;
-    let amount_commitment =
-        compute_lattice_commitment(amount_witness.amount, &amount_witness.randomness);
-    let next_participants =
-        build_next_participants(prev_state, sender_index, receiver_index, &amount_commitment)?;
-    let amount_proof = prove_transfer_amount(systems, amount_witness)?;
-    let sender_post_balance_proof = prove_balance_opening(systems, &sender_after_witness)?;
+    let sender_after_amount = apply_amount_to_sender_balance(sender_before_witness.amount, delta)?;
 
-    let bundle = UpdateProposalBundle {
+    let (amount_ciphertext, amount_witness) = encrypt_amount(rng, system, delta)?;
+    let (sender_after_ciphertext, sender_after_witness) =
+        encrypt_amount(rng, system, sender_after_amount)?;
+    let sender_proof = prove_amounts(
+        system,
+        &[
+            (&amount_ciphertext, &amount_witness),
+            (&sender_after_ciphertext, &sender_after_witness),
+        ],
+    )?;
+
+    let next_version = prev_state.version + 1;
+    let proposal = TransferProposal {
         channel_id: prev_state.channel_id,
-        next_version: prev_state.version + 1,
+        next_version,
         prev_state_hash: state_signing_hash(prev_state),
         sender_index,
         receiver_index,
-        amount_commitment,
-        amount_proof: amount_proof.envelope_bytes,
-        next_participants,
-        sender_post_balance_proof: sender_post_balance_proof.envelope_bytes,
-        proof_format_version: 2,
+        amount_ciphertext,
+        sender_after_ciphertext,
+        sender_proof,
+        proof_format_version: PROOF_FORMAT_VERSION,
+    };
+    let receiver_share = ReceiverWitnessShare {
+        channel_id: prev_state.channel_id,
+        next_version,
+        sender_index,
+        receiver_index,
+        delta,
+        r: amount_witness.encryption.r.clone(),
+        e1u: amount_witness.encryption.e1u.clone(),
+        e1v: amount_witness.encryption.e1v.clone(),
+        e2u: amount_witness.encryption.e2u.clone(),
+        e2v: amount_witness.encryption.e2v.clone(),
     };
 
+    Ok(SenderTransferArtifacts {
+        proposal,
+        receiver_share,
+        sender_after_witness,
+    })
+}
+
+pub fn accept_transfer_update<R: Rng>(
+    rng: &mut R,
+    system: &PreparedChannelSystem,
+    prev_state: &OffchainState,
+    proposal: &TransferProposal,
+    share: &ReceiverWitnessShare,
+    receiver_before_witness: &HiddenAmountWitness,
+) -> Result<ReceiverAcceptanceArtifacts, ChannelStateError> {
+    if proposal.channel_id != prev_state.channel_id {
+        return Err(ChannelStateError::ChannelIdMismatch);
+    }
+    if proposal.next_version != prev_state.version + 1 {
+        return Err(ChannelStateError::NextVersionMismatch);
+    }
+    if proposal.prev_state_hash != state_signing_hash(prev_state) {
+        return Err(ChannelStateError::PrevStateHashMismatch);
+    }
+    if proposal.proof_format_version != PROOF_FORMAT_VERSION {
+        return Err(ChannelStateError::UnsupportedProofFormat(
+            proposal.proof_format_version,
+        ));
+    }
+    if proposal.sender_index == proposal.receiver_index {
+        return Err(ChannelStateError::InvalidParticipantIndices);
+    }
+    if share.channel_id != proposal.channel_id
+        || share.next_version != proposal.next_version
+        || share.sender_index != proposal.sender_index
+        || share.receiver_index != proposal.receiver_index
+    {
+        return Err(ChannelStateError::ReceiverWitnessShareMismatch);
+    }
+
+    // The share must open exactly the published amount ciphertext.
+    if witness_share_ciphertext(system, share)? != proposal.amount_ciphertext {
+        return Err(ChannelStateError::ReceiverWitnessShareMismatch);
+    }
+
+    verify_amounts_proof(
+        system,
+        &[
+            &proposal.amount_ciphertext,
+            &proposal.sender_after_ciphertext,
+        ],
+        &proposal.sender_proof,
+    )
+    .map_err(|_| ChannelStateError::SenderProofRejected)?;
+
+    let sender_pos = participant_position(&prev_state.participants, proposal.sender_index)?;
+    let receiver_pos = participant_position(&prev_state.participants, proposal.receiver_index)?;
+    verify_witness_matches_ciphertext(
+        system,
+        receiver_before_witness,
+        &prev_state.participants[receiver_pos].balance_ciphertext,
+    )?;
+
+    let receiver_after_amount =
+        apply_amount_to_receiver_balance(system, receiver_before_witness.amount, share.delta)?;
+    let (receiver_after_ciphertext, receiver_after_witness) =
+        encrypt_amount(rng, system, receiver_after_amount)?;
+    let receiver_proof = prove_amounts(
+        system,
+        &[(&receiver_after_ciphertext, &receiver_after_witness)],
+    )?;
+
+    let mut next_participants = Vec::with_capacity(prev_state.participants.len());
+    for (position, prev_leaf) in prev_state.participants.iter().enumerate() {
+        let mut next_leaf = prev_leaf.clone();
+        next_leaf.state_version = proposal.next_version;
+        if position == sender_pos {
+            next_leaf.balance_ciphertext = proposal.sender_after_ciphertext.clone();
+        } else if position == receiver_pos {
+            next_leaf.balance_ciphertext = receiver_after_ciphertext.clone();
+        }
+        next_participants.push(next_leaf);
+    }
+
+    let bundle = UpdateProposalBundle {
+        channel_id: proposal.channel_id,
+        next_version: proposal.next_version,
+        prev_state_hash: proposal.prev_state_hash,
+        sender_index: proposal.sender_index,
+        receiver_index: proposal.receiver_index,
+        amount_ciphertext: proposal.amount_ciphertext.clone(),
+        sender_proof: proposal.sender_proof.clone(),
+        receiver_proof,
+        next_participants,
+        proof_format_version: PROOF_FORMAT_VERSION,
+    };
     let next_state = state_with_computed_root(
         prev_state.channel_id,
         bundle.next_version,
@@ -137,25 +256,16 @@ pub fn propose_transfer_update(
         transition_meta_hash(&bundle),
     );
 
-    let receiver_share = ReceiverWitnessShare {
-        channel_id: prev_state.channel_id,
-        next_version: prev_state.version + 1,
-        sender_index,
-        receiver_index,
-        delta: amount_witness.amount,
-        r_amount: amount_witness.randomness,
-    };
-
-    Ok(TransferUpdateArtifacts {
+    Ok(ReceiverAcceptanceArtifacts {
         bundle,
         next_state,
-        receiver_share,
-        sender_after_witness,
+        receiver_after_witness,
     })
 }
 
+/// Validation every participant runs before signing the next state.
 pub fn verify_update_bundle(
-    systems: &DualBetaPreparedSystems,
+    system: &PreparedChannelSystem,
     prev_state: &OffchainState,
     bundle: &UpdateProposalBundle,
 ) -> Result<OffchainState, ChannelStateError> {
@@ -168,6 +278,11 @@ pub fn verify_update_bundle(
     if bundle.prev_state_hash != state_signing_hash(prev_state) {
         return Err(ChannelStateError::PrevStateHashMismatch);
     }
+    if bundle.proof_format_version != PROOF_FORMAT_VERSION {
+        return Err(ChannelStateError::UnsupportedProofFormat(
+            bundle.proof_format_version,
+        ));
+    }
     if bundle.next_participants.len() != prev_state.participants.len() {
         return Err(ChannelStateError::ParticipantCountMismatch);
     }
@@ -176,14 +291,6 @@ pub fn verify_update_bundle(
     let receiver_pos = participant_position(&bundle.next_participants, bundle.receiver_index)?;
     if sender_pos == receiver_pos {
         return Err(ChannelStateError::InvalidParticipantIndices);
-    }
-
-    let amount_proof = TransferAmountProof {
-        envelope_bytes: bundle.amount_proof.clone(),
-    };
-    let verified_amount = verify_transfer_amount_proof(systems, &amount_proof)?;
-    if verified_amount.commitment != bundle.amount_commitment {
-        return Err(ChannelStateError::AmountProofCommitmentMismatch);
     }
 
     for (prev_leaf, next_leaf) in prev_state
@@ -200,35 +307,35 @@ pub fn verify_update_bundle(
                 prev_leaf.participant_index,
             ));
         }
-
-        let expected_commitment = if prev_leaf.participant_index == bundle.sender_index {
-            sub_commitments(&prev_leaf.balance_commitment, &bundle.amount_commitment)
-        } else if prev_leaf.participant_index == bundle.receiver_index {
-            add_commitments(&prev_leaf.balance_commitment, &bundle.amount_commitment)
-        } else {
-            prev_leaf.balance_commitment
-        };
-
-        if next_leaf.balance_commitment != expected_commitment {
-            if prev_leaf.participant_index == bundle.sender_index {
-                return Err(ChannelStateError::SenderCommitmentMismatch);
-            }
-            if prev_leaf.participant_index == bundle.receiver_index {
-                return Err(ChannelStateError::ReceiverCommitmentMismatch);
-            }
-            return Err(ChannelStateError::UnexpectedUnchangedCommitment(
+        if next_leaf.participant_index != bundle.sender_index
+            && next_leaf.participant_index != bundle.receiver_index
+            && next_leaf.balance_ciphertext != prev_leaf.balance_ciphertext
+        {
+            return Err(ChannelStateError::UnexpectedUnchangedCiphertext(
                 prev_leaf.participant_index,
             ));
         }
     }
 
-    let sender_proof = BalanceProof {
-        envelope_bytes: bundle.sender_post_balance_proof.clone(),
-    };
-    let verified_sender = verify_balance_proof(systems, &sender_proof)?;
-    if verified_sender.commitment != bundle.next_participants[sender_pos].balance_commitment {
-        return Err(ChannelStateError::SenderProofCommitmentMismatch);
-    }
+    // The sender proof binds the amount ciphertext and the sender's new
+    // balance ciphertext: both well-formed encryptions of values in
+    // [0, bound). The non-negative range rules out overdraft encodings.
+    verify_amounts_proof(
+        system,
+        &[
+            &bundle.amount_ciphertext,
+            &bundle.next_participants[sender_pos].balance_ciphertext,
+        ],
+        &bundle.sender_proof,
+    )
+    .map_err(|_| ChannelStateError::SenderProofRejected)?;
+
+    verify_amounts_proof(
+        system,
+        &[&bundle.next_participants[receiver_pos].balance_ciphertext],
+        &bundle.receiver_proof,
+    )
+    .map_err(|_| ChannelStateError::ReceiverProofRejected)?;
 
     Ok(state_with_computed_root(
         prev_state.channel_id,
@@ -239,340 +346,295 @@ pub fn verify_update_bundle(
     ))
 }
 
-pub fn verify_receiver_witness_share(
-    systems: &DualBetaPreparedSystems,
-    prev_state: &OffchainState,
-    bundle: &UpdateProposalBundle,
-    receiver_before_witness: &HiddenAmountWitness,
-    share: &ReceiverWitnessShare,
-) -> Result<HiddenAmountWitness, ChannelStateError> {
-    if share.channel_id != bundle.channel_id
-        || share.next_version != bundle.next_version
-        || share.sender_index != bundle.sender_index
-        || share.receiver_index != bundle.receiver_index
-    {
-        return Err(ChannelStateError::ReceiverWitnessShareMismatch);
-    }
-
-    let amount_witness = HiddenAmountWitness {
-        amount: share.delta,
-        randomness: share.r_amount,
-    };
-    let share_commitment =
-        compute_lattice_commitment(amount_witness.amount, &amount_witness.randomness);
-    if share_commitment != bundle.amount_commitment {
-        return Err(ChannelStateError::ReceiverWitnessShareMismatch);
-    }
-
-    let amount_proof = TransferAmountProof {
-        envelope_bytes: bundle.amount_proof.clone(),
-    };
-    let verified_amount = verify_transfer_amount_proof(systems, &amount_proof)?;
-    if verified_amount.commitment != share_commitment {
-        return Err(ChannelStateError::ReceiverWitnessShareMismatch);
-    }
-
-    let receiver_pos = participant_position(&prev_state.participants, share.receiver_index)?;
-    verify_witness_matches_commitment(
-        receiver_before_witness,
-        &prev_state.participants[receiver_pos].balance_commitment,
-    )?;
-    let receiver_after = apply_amount_to_receiver_balance(
-        receiver_before_witness,
-        &amount_witness,
-        systems.bounds().balance_randomness_beta,
-    )?;
-
-    if bundle.next_participants[receiver_pos].balance_commitment
-        != compute_lattice_commitment(receiver_after.amount, &receiver_after.randomness)
-    {
-        return Err(ChannelStateError::ReceiverWitnessShareMismatch);
-    }
-
-    Ok(receiver_after)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use channel_types::Hash32;
-    use proof_adapter::{DualBetaBounds, prepare_dual_beta_systems};
+    use rand::SeedableRng;
+    use rand::rngs::SmallRng;
+    use regev_adapter::{SecurityLevel, generate_channel_encryption_key, prepare_channel_system};
 
-    fn systems() -> DualBetaPreparedSystems {
-        prepare_dual_beta_systems(DualBetaBounds::new(31, 200_000).expect("valid bounds"))
-            .expect("systems should prepare")
+    const RING_DIMENSION: usize = 128;
+    const VALUE_BITS: usize = 16;
+    const BOUND: u64 = 50_000;
+    const CHANNEL_ID: Hash32 = [7_u8; 32];
+
+    struct Fixture {
+        system: PreparedChannelSystem,
+        rng: SmallRng,
+        prev_state: OffchainState,
+        witnesses: Vec<HiddenAmountWitness>,
     }
 
-    fn randomness_from_prefix(prefix: &[i64]) -> channel_types::LatticeRandomness {
-        let mut r: channel_types::LatticeRandomness = core::array::from_fn(|_| 0_i64);
-        for (idx, value) in prefix.iter().enumerate() {
-            r[idx] = *value;
+    fn fixture(balances: &[u64]) -> Fixture {
+        let mut rng = SmallRng::seed_from_u64(42);
+        let (encryption_key, _) =
+            generate_channel_encryption_key(&mut rng, RING_DIMENSION).expect("keygen");
+        let system =
+            prepare_channel_system(&encryption_key, VALUE_BITS, BOUND, SecurityLevel::Test)
+                .expect("prepare");
+
+        let mut participants = Vec::new();
+        let mut witnesses = Vec::new();
+        for (index, &balance) in balances.iter().enumerate() {
+            let (ciphertext, witness) =
+                encrypt_amount(&mut rng, &system, balance).expect("encrypt");
+            participants.push(ParticipantLeaf {
+                channel_id: CHANNEL_ID,
+                state_version: 0,
+                participant_index: index as u16,
+                withdraw_key: [index as u8; 20],
+                balance_ciphertext: ciphertext,
+            });
+            witnesses.push(witness);
         }
-        r
+        let prev_state =
+            state_with_computed_root(CHANNEL_ID, 0, [0_u8; 32], participants, [1_u8; 32]);
+
+        Fixture {
+            system,
+            rng,
+            prev_state,
+            witnesses,
+        }
     }
 
     #[test]
-    fn propose_and_verify_three_party_transfer() {
-        let systems = systems();
-        let channel_id = [7_u8; 32];
-        let sender_before = HiddenAmountWitness {
-            amount: 500,
-            randomness: randomness_from_prefix(&[10, 10, 10, 10]),
-        };
-        let receiver_before = HiddenAmountWitness {
-            amount: 100,
-            randomness: randomness_from_prefix(&[2, 2, 2, 2]),
-        };
-        let prev_state = state_with_computed_root(
-            channel_id,
+    fn propose_accept_and_verify_three_party_transfer() {
+        let mut fx = fixture(&[500, 100, 75]);
+
+        let sender_artifacts = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
             0,
-            [0_u8; 32],
-            vec![
-                leaf(
-                    channel_id,
-                    0,
-                    0,
-                    compute_lattice_commitment(500, &sender_before.randomness),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    1,
-                    compute_lattice_commitment(100, &receiver_before.randomness),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    2,
-                    compute_lattice_commitment(75, &randomness_from_prefix(&[0, 0, 0, 0])),
-                ),
-            ],
-            [1_u8; 32],
-        );
-        let amount_witness = HiddenAmountWitness {
-            amount: 25,
-            randomness: randomness_from_prefix(&[1, 1, 1, 1]),
-        };
-
-        let artifacts =
-            propose_transfer_update(&systems, &prev_state, 0, 1, &sender_before, &amount_witness)
-                .expect("proposal should be built");
-        let verified_state = verify_update_bundle(&systems, &prev_state, &artifacts.bundle)
-            .expect("bundle should verify");
-
-        assert_eq!(verified_state, artifacts.next_state);
-
-        let receiver_after = verify_receiver_witness_share(
-            &systems,
-            &prev_state,
-            &artifacts.bundle,
-            &receiver_before,
-            &artifacts.receiver_share,
+            1,
+            &fx.witnesses[0],
+            25,
         )
-        .expect("receiver share should verify");
+        .expect("proposal should be built");
+        assert_eq!(sender_artifacts.sender_after_witness.amount, 475);
+
+        let receiver_artifacts = accept_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
+            &sender_artifacts.proposal,
+            &sender_artifacts.receiver_share,
+            &fx.witnesses[1],
+        )
+        .expect("acceptance should be built");
+        assert_eq!(receiver_artifacts.receiver_after_witness.amount, 125);
+
+        let verified_state =
+            verify_update_bundle(&fx.system, &fx.prev_state, &receiver_artifacts.bundle)
+                .expect("bundle should verify");
+        assert_eq!(verified_state, receiver_artifacts.next_state);
+
+        // The parties' retained witnesses open their new leaves.
+        verify_witness_matches_ciphertext(
+            &fx.system,
+            &sender_artifacts.sender_after_witness,
+            &receiver_artifacts.bundle.next_participants[0].balance_ciphertext,
+        )
+        .expect("sender witness opens new sender leaf");
+        verify_witness_matches_ciphertext(
+            &fx.system,
+            &receiver_artifacts.receiver_after_witness,
+            &receiver_artifacts.bundle.next_participants[1].balance_ciphertext,
+        )
+        .expect("receiver witness opens new receiver leaf");
+        // The third participant's leaf is untouched.
         assert_eq!(
-            compute_lattice_commitment(receiver_after.amount, &receiver_after.randomness),
-            artifacts.bundle.next_participants[1].balance_commitment
+            receiver_artifacts.bundle.next_participants[2].balance_ciphertext,
+            fx.prev_state.participants[2].balance_ciphertext
         );
+    }
+
+    #[test]
+    fn overdraft_is_rejected_at_proposal() {
+        let mut fx = fixture(&[10, 100]);
+        assert!(matches!(
+            propose_transfer_update(
+                &mut fx.rng,
+                &fx.system,
+                &fx.prev_state,
+                0,
+                1,
+                &fx.witnesses[0],
+                20,
+            ),
+            Err(ChannelStateError::Proof(RegevAdapterError::AmountUnderflow))
+        ));
+    }
+
+    #[test]
+    fn receiver_overflow_beyond_bound_is_rejected() {
+        let mut fx = fixture(&[500, BOUND - 10]);
+        let sender_artifacts = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
+            0,
+            1,
+            &fx.witnesses[0],
+            25,
+        )
+        .expect("proposal should be built");
+
+        assert!(matches!(
+            accept_transfer_update(
+                &mut fx.rng,
+                &fx.system,
+                &fx.prev_state,
+                &sender_artifacts.proposal,
+                &sender_artifacts.receiver_share,
+                &fx.witnesses[1],
+            ),
+            Err(ChannelStateError::Proof(
+                RegevAdapterError::AmountOutOfRange { .. }
+            ))
+        ));
     }
 
     #[test]
     fn tampered_receiver_share_is_rejected() {
-        let systems = systems();
-        let channel_id = [7_u8; 32];
-        let prev_state = state_with_computed_root(
-            channel_id,
+        let mut fx = fixture(&[500, 100]);
+        let sender_artifacts = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
             0,
-            [0_u8; 32],
-            vec![
-                leaf(
-                    channel_id,
-                    0,
-                    0,
-                    compute_lattice_commitment(500, &randomness_from_prefix(&[10, 10, 10, 10])),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    1,
-                    compute_lattice_commitment(100, &randomness_from_prefix(&[2, 2, 2, 2])),
-                ),
-            ],
-            [1_u8; 32],
-        );
-        let sender_before = HiddenAmountWitness {
-            amount: 500,
-            randomness: randomness_from_prefix(&[10, 10, 10, 10]),
-        };
-        let receiver_before = HiddenAmountWitness {
-            amount: 100,
-            randomness: randomness_from_prefix(&[2, 2, 2, 2]),
-        };
-        let amount_witness = HiddenAmountWitness {
-            amount: 25,
-            randomness: randomness_from_prefix(&[1, 1, 1, 1]),
-        };
+            1,
+            &fx.witnesses[0],
+            25,
+        )
+        .expect("proposal should be built");
 
-        let artifacts =
-            propose_transfer_update(&systems, &prev_state, 0, 1, &sender_before, &amount_witness)
-                .expect("proposal should be built");
-        let mut tampered_share = artifacts.receiver_share.clone();
+        let mut tampered_share = sender_artifacts.receiver_share.clone();
         tampered_share.delta += 1;
 
-        assert!(
-            verify_receiver_witness_share(
-                &systems,
-                &prev_state,
-                &artifacts.bundle,
-                &receiver_before,
+        assert!(matches!(
+            accept_transfer_update(
+                &mut fx.rng,
+                &fx.system,
+                &fx.prev_state,
+                &sender_artifacts.proposal,
                 &tampered_share,
-            )
-            .is_err()
-        );
+                &fx.witnesses[1],
+            ),
+            Err(ChannelStateError::ReceiverWitnessShareMismatch)
+        ));
     }
 
     #[test]
-    fn tampered_amount_proof_is_rejected() {
-        let systems = systems();
-        let channel_id = [7_u8; 32];
-        let prev_state = state_with_computed_root(
-            channel_id,
+    fn tampered_sender_proof_is_rejected_by_receiver() {
+        let mut fx = fixture(&[500, 100]);
+        let sender_artifacts = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
             0,
-            [0_u8; 32],
-            vec![
-                leaf(
-                    channel_id,
-                    0,
-                    0,
-                    compute_lattice_commitment(500, &randomness_from_prefix(&[10, 10, 10, 10])),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    1,
-                    compute_lattice_commitment(100, &randomness_from_prefix(&[2, 2, 2, 2])),
-                ),
-            ],
-            [1_u8; 32],
-        );
-        let sender_before = HiddenAmountWitness {
-            amount: 500,
-            randomness: randomness_from_prefix(&[10, 10, 10, 10]),
-        };
-        let amount_witness = HiddenAmountWitness {
-            amount: 25,
-            randomness: randomness_from_prefix(&[1, 1, 1, 1]),
-        };
-        let mut artifacts =
-            propose_transfer_update(&systems, &prev_state, 0, 1, &sender_before, &amount_witness)
-                .expect("proposal should be built");
-        artifacts.bundle.amount_proof[0] ^= 0x01;
+            1,
+            &fx.witnesses[0],
+            25,
+        )
+        .expect("proposal should be built");
 
-        assert!(verify_update_bundle(&systems, &prev_state, &artifacts.bundle).is_err());
+        let mut tampered = sender_artifacts.proposal.clone();
+        let last = tampered.sender_proof.len() - 1;
+        tampered.sender_proof[last] ^= 0x01;
+
+        assert!(matches!(
+            accept_transfer_update(
+                &mut fx.rng,
+                &fx.system,
+                &fx.prev_state,
+                &tampered,
+                &sender_artifacts.receiver_share,
+                &fx.witnesses[1],
+            ),
+            Err(ChannelStateError::SenderProofRejected)
+        ));
+    }
+
+    fn accepted_bundle(fx: &mut Fixture) -> UpdateProposalBundle {
+        let sender_artifacts = propose_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
+            0,
+            1,
+            &fx.witnesses[0],
+            25,
+        )
+        .expect("proposal should be built");
+        accept_transfer_update(
+            &mut fx.rng,
+            &fx.system,
+            &fx.prev_state,
+            &sender_artifacts.proposal,
+            &sender_artifacts.receiver_share,
+            &fx.witnesses[1],
+        )
+        .expect("acceptance should be built")
+        .bundle
     }
 
     #[test]
     fn tampered_unchanged_participant_is_rejected() {
-        let systems = systems();
-        let channel_id = [7_u8; 32];
-        let prev_state = state_with_computed_root(
-            channel_id,
-            0,
-            [0_u8; 32],
-            vec![
-                leaf(
-                    channel_id,
-                    0,
-                    0,
-                    compute_lattice_commitment(500, &randomness_from_prefix(&[10, 10, 10, 10])),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    1,
-                    compute_lattice_commitment(100, &randomness_from_prefix(&[2, 2, 2, 2])),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    2,
-                    compute_lattice_commitment(75, &randomness_from_prefix(&[0, 0, 0, 0])),
-                ),
-            ],
-            [1_u8; 32],
-        );
-        let sender_before = HiddenAmountWitness {
-            amount: 500,
-            randomness: randomness_from_prefix(&[10, 10, 10, 10]),
-        };
-        let amount_witness = HiddenAmountWitness {
-            amount: 25,
-            randomness: randomness_from_prefix(&[1, 1, 1, 1]),
-        };
-        let mut artifacts =
-            propose_transfer_update(&systems, &prev_state, 0, 1, &sender_before, &amount_witness)
-                .expect("proposal should be built");
-        artifacts.bundle.next_participants[2].balance_commitment[0] += 1;
-
-        assert!(verify_update_bundle(&systems, &prev_state, &artifacts.bundle).is_err());
-    }
-
-    #[test]
-    fn sender_proof_must_match_sender_next_commitment() {
-        let systems = systems();
-        let channel_id = [7_u8; 32];
-        let prev_state = state_with_computed_root(
-            channel_id,
-            0,
-            [0_u8; 32],
-            vec![
-                leaf(
-                    channel_id,
-                    0,
-                    0,
-                    compute_lattice_commitment(500, &randomness_from_prefix(&[10, 10, 10, 10])),
-                ),
-                leaf(
-                    channel_id,
-                    0,
-                    1,
-                    compute_lattice_commitment(100, &randomness_from_prefix(&[2, 2, 2, 2])),
-                ),
-            ],
-            [1_u8; 32],
-        );
-        let sender_before = HiddenAmountWitness {
-            amount: 500,
-            randomness: randomness_from_prefix(&[10, 10, 10, 10]),
-        };
-        let amount_witness = HiddenAmountWitness {
-            amount: 25,
-            randomness: randomness_from_prefix(&[1, 1, 1, 1]),
-        };
-        let mut artifacts =
-            propose_transfer_update(&systems, &prev_state, 0, 1, &sender_before, &amount_witness)
-                .expect("proposal should be built");
-        artifacts.bundle.next_participants[0].balance_commitment[0] += 1;
+        let mut fx = fixture(&[500, 100, 75]);
+        let mut bundle = accepted_bundle(&mut fx);
+        bundle.next_participants[2].balance_ciphertext.c1[0] ^= 1;
 
         assert!(matches!(
-            verify_update_bundle(&systems, &prev_state, &artifacts.bundle),
-            Err(ChannelStateError::SenderCommitmentMismatch)
-                | Err(ChannelStateError::SenderProofCommitmentMismatch)
+            verify_update_bundle(&fx.system, &fx.prev_state, &bundle),
+            Err(ChannelStateError::UnexpectedUnchangedCiphertext(2))
         ));
     }
 
-    fn leaf(
-        channel_id: Hash32,
-        state_version: u64,
-        participant_index: u16,
-        balance_commitment: channel_types::LatticeCommitment,
-    ) -> ParticipantLeaf {
-        ParticipantLeaf {
-            channel_id,
-            state_version,
-            participant_index,
-            withdraw_key: [participant_index as u8; 20],
-            balance_commitment,
-        }
+    #[test]
+    fn tampered_sender_leaf_is_rejected() {
+        let mut fx = fixture(&[500, 100]);
+        let mut bundle = accepted_bundle(&mut fx);
+        bundle.next_participants[0].balance_ciphertext.c2[0] ^= 1;
+
+        assert!(matches!(
+            verify_update_bundle(&fx.system, &fx.prev_state, &bundle),
+            Err(ChannelStateError::SenderProofRejected)
+        ));
+    }
+
+    #[test]
+    fn tampered_receiver_leaf_is_rejected() {
+        let mut fx = fixture(&[500, 100]);
+        let mut bundle = accepted_bundle(&mut fx);
+        bundle.next_participants[1].balance_ciphertext.c2[0] ^= 1;
+
+        assert!(matches!(
+            verify_update_bundle(&fx.system, &fx.prev_state, &bundle),
+            Err(ChannelStateError::ReceiverProofRejected)
+        ));
+    }
+
+    #[test]
+    fn swapped_proofs_are_rejected() {
+        let mut fx = fixture(&[500, 100]);
+        let mut bundle = accepted_bundle(&mut fx);
+        core::mem::swap(&mut bundle.sender_proof, &mut bundle.receiver_proof);
+
+        assert!(verify_update_bundle(&fx.system, &fx.prev_state, &bundle).is_err());
+    }
+
+    #[test]
+    fn tampered_amount_ciphertext_is_rejected() {
+        let mut fx = fixture(&[500, 100]);
+        let mut bundle = accepted_bundle(&mut fx);
+        bundle.amount_ciphertext.c1[0] ^= 1;
+
+        assert!(matches!(
+            verify_update_bundle(&fx.system, &fx.prev_state, &bundle),
+            Err(ChannelStateError::SenderProofRejected)
+        ));
     }
 }
