@@ -3,8 +3,32 @@ use sha3::{Digest, Keccak256};
 pub type Hash32 = [u8; 32];
 pub type Address20 = [u8; 20];
 pub type SigningPublicKey = [u8; 32];
-pub type LatticeCommitment = [u64; sis_amount_stark::params::M];
-pub type LatticeRandomness = [i64; sis_amount_stark::params::N];
+
+/// A Regev (Ring-LWE) ciphertext `(c1, c2)` over `Z_q[x]/(x^n + 1)` holding
+/// one hidden amount. Coefficients are canonical BabyBear residues
+/// (`q = 2^31 - 2^27 + 1`); the amount is bit-decomposed into the low
+/// message coefficients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BalanceCiphertext {
+    pub c1: Vec<u32>,
+    pub c2: Vec<u32>,
+}
+
+impl BalanceCiphertext {
+    pub fn ring_dimension(&self) -> usize {
+        self.c1.len()
+    }
+}
+
+/// The channel-wide Regev encryption key `(a, b = a·s + e)` all balance
+/// ciphertexts are encrypted under. The matching decryption key is not
+/// required for channel operation; participants track their own balances
+/// through the encryption witnesses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelEncryptionKey {
+    pub a: Vec<u32>,
+    pub b: Vec<u32>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelParams {
@@ -31,7 +55,7 @@ pub struct ParticipantLeaf {
     pub state_version: u64,
     pub participant_index: u16,
     pub withdraw_key: Address20,
-    pub balance_commitment: LatticeCommitment,
+    pub balance_ciphertext: BalanceCiphertext,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +80,28 @@ pub struct SignedState {
     pub signatures: Vec<ParticipantSignature>,
 }
 
+/// The sender's half of a transfer: the encrypted amount, the sender's
+/// re-encrypted post-transfer balance, and one transfer STARK proving that
+/// all three ciphertexts (previous leaf, amount, new leaf) are well-formed
+/// and that `sender_before = sender_after + delta` as n-bit integers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferProposal {
+    pub channel_id: Hash32,
+    pub next_version: u64,
+    pub prev_state_hash: Hash32,
+    pub sender_index: u16,
+    pub receiver_index: u16,
+    pub amount_ciphertext: BalanceCiphertext,
+    pub sender_after_ciphertext: BalanceCiphertext,
+    /// Transfer proof for
+    /// `(prev sender leaf, amount_ciphertext, sender_after_ciphertext)`.
+    pub sender_transfer_proof: Vec<u8>,
+    pub proof_format_version: u32,
+}
+
+/// The completed update: the receiver verified the amount through the
+/// witness share and contributed their own re-encrypted balance together
+/// with a second transfer proof (`receiver_after = receiver_before + delta`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateProposalBundle {
     pub channel_id: Hash32,
@@ -63,13 +109,21 @@ pub struct UpdateProposalBundle {
     pub prev_state_hash: Hash32,
     pub sender_index: u16,
     pub receiver_index: u16,
-    pub amount_commitment: LatticeCommitment,
-    pub amount_proof: Vec<u8>,
+    pub amount_ciphertext: BalanceCiphertext,
+    /// Transfer proof binding the previous sender leaf, the amount
+    /// ciphertext and the new sender leaf: `before = after + delta`.
+    pub sender_transfer_proof: Vec<u8>,
+    /// Transfer proof binding the new receiver leaf, the amount ciphertext
+    /// and the previous receiver leaf: `new = old + delta`.
+    pub receiver_transfer_proof: Vec<u8>,
     pub next_participants: Vec<ParticipantLeaf>,
-    pub sender_post_balance_proof: Vec<u8>,
     pub proof_format_version: u32,
 }
 
+/// Private data the sender hands the receiver: the transfer amount and the
+/// full encryption randomness of the amount ciphertext, so the receiver can
+/// re-encrypt deterministically and confirm the published ciphertext
+/// actually encrypts `delta`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiverWitnessShare {
     pub channel_id: Hash32,
@@ -77,7 +131,14 @@ pub struct ReceiverWitnessShare {
     pub sender_index: u16,
     pub receiver_index: u16,
     pub delta: u64,
-    pub r_amount: LatticeRandomness,
+    /// Ternary encryption randomness of the amount ciphertext.
+    pub r: Vec<i8>,
+    /// CBD(2) noise halves for `c1` (`e1 = e1u - e1v`).
+    pub e1u: Vec<u8>,
+    pub e1v: Vec<u8>,
+    /// CBD(2) noise halves for `c2`.
+    pub e2u: Vec<u8>,
+    pub e2v: Vec<u8>,
 }
 
 pub fn empty_hash() -> Hash32 {
@@ -89,16 +150,26 @@ pub fn hash_bytes(bytes: &[u8]) -> Hash32 {
     digest.into()
 }
 
+fn extend_with_ciphertext(bytes: &mut Vec<u8>, ciphertext: &BalanceCiphertext) {
+    bytes.extend_from_slice(&(ciphertext.c1.len() as u32).to_be_bytes());
+    for coefficient in &ciphertext.c1 {
+        bytes.extend_from_slice(&coefficient.to_be_bytes());
+    }
+    bytes.extend_from_slice(&(ciphertext.c2.len() as u32).to_be_bytes());
+    for coefficient in &ciphertext.c2 {
+        bytes.extend_from_slice(&coefficient.to_be_bytes());
+    }
+}
+
 pub fn leaf_hash(leaf: &ParticipantLeaf) -> Hash32 {
-    let mut bytes = Vec::with_capacity(32 + 8 + 2 + 20 + (8 * sis_amount_stark::params::M) + 32);
-    bytes.extend_from_slice(b"mpc:participant-leaf:v1");
+    let mut bytes =
+        Vec::with_capacity(32 + 8 + 2 + 20 + 8 + 8 * leaf.balance_ciphertext.ring_dimension() + 32);
+    bytes.extend_from_slice(b"mpc:participant-leaf:v2");
     bytes.extend_from_slice(&leaf.channel_id);
     bytes.extend_from_slice(&leaf.state_version.to_be_bytes());
     bytes.extend_from_slice(&leaf.participant_index.to_be_bytes());
     bytes.extend_from_slice(&leaf.withdraw_key);
-    for limb in leaf.balance_commitment {
-        bytes.extend_from_slice(&limb.to_be_bytes());
-    }
+    extend_with_ciphertext(&mut bytes, &leaf.balance_ciphertext);
     hash_bytes(&bytes)
 }
 
@@ -138,23 +209,24 @@ pub fn transition_meta_hash(bundle: &UpdateProposalBundle) -> Hash32 {
             + 32
             + 2
             + 2
-            + (8 * sis_amount_stark::params::M)
-            + bundle.amount_proof.len()
-            + 4
-            + bundle.sender_post_balance_proof.len(),
+            + 8
+            + 8 * bundle.amount_ciphertext.ring_dimension()
+            + bundle.sender_transfer_proof.len()
+            + bundle.receiver_transfer_proof.len()
+            + 4,
     );
-    bytes.extend_from_slice(b"mpc:transition-meta:v1");
+    bytes.extend_from_slice(b"mpc:transition-meta:v3");
     bytes.extend_from_slice(&bundle.channel_id);
     bytes.extend_from_slice(&bundle.next_version.to_be_bytes());
     bytes.extend_from_slice(&bundle.prev_state_hash);
     bytes.extend_from_slice(&bundle.sender_index.to_be_bytes());
     bytes.extend_from_slice(&bundle.receiver_index.to_be_bytes());
-    for limb in bundle.amount_commitment {
-        bytes.extend_from_slice(&limb.to_be_bytes());
-    }
-    bytes.extend_from_slice(&bundle.amount_proof);
+    extend_with_ciphertext(&mut bytes, &bundle.amount_ciphertext);
     bytes.extend_from_slice(&bundle.proof_format_version.to_be_bytes());
-    bytes.extend_from_slice(&bundle.sender_post_balance_proof);
+    bytes.extend_from_slice(&(bundle.sender_transfer_proof.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&bundle.sender_transfer_proof);
+    bytes.extend_from_slice(&(bundle.receiver_transfer_proof.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&bundle.receiver_transfer_proof);
     hash_bytes(&bytes)
 }
 
@@ -194,24 +266,6 @@ pub fn state_with_computed_root(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sis_amount_stark::{compute_commitment, prove_amount, verify_amount};
-
-    fn randomness_from_prefix(prefix: &[i64]) -> LatticeRandomness {
-        let mut r = [0_i64; sis_amount_stark::params::N];
-        for (idx, value) in prefix.iter().enumerate() {
-            r[idx] = *value;
-        }
-        r
-    }
-
-    #[test]
-    fn imported_sis_amount_stark_smoke_test() {
-        let randomness = randomness_from_prefix(&[1, 0, -1, 2]);
-        let (proof, public_inputs) = prove_amount(55, randomness).expect("proof should succeed");
-        verify_amount(&proof, &public_inputs).expect("proof should verify");
-        let expected = compute_commitment(55, &randomness);
-        assert_eq!(public_inputs.c, expected.to_vec());
-    }
 
     fn hash32(byte: u8) -> Hash32 {
         [byte; 32]
@@ -221,21 +275,24 @@ mod tests {
         [byte; 20]
     }
 
-    fn leaf(index: u16, commitment_seed: u64) -> ParticipantLeaf {
+    fn ciphertext(seed: u32) -> BalanceCiphertext {
+        BalanceCiphertext {
+            c1: (0..8)
+                .map(|i| seed.wrapping_mul(31).wrapping_add(i))
+                .collect(),
+            c2: (0..8)
+                .map(|i| seed.wrapping_mul(17).wrapping_add(i))
+                .collect(),
+        }
+    }
+
+    fn leaf(index: u16, ciphertext_seed: u32) -> ParticipantLeaf {
         ParticipantLeaf {
             channel_id: hash32(9),
             state_version: 3,
             participant_index: index,
             withdraw_key: address20(index as u8),
-            balance_commitment: compute_commitment(
-                commitment_seed,
-                &randomness_from_prefix(&[
-                    index as i64,
-                    index as i64 + 1,
-                    index as i64 + 2,
-                    index as i64 + 3,
-                ]),
-            ),
+            balance_ciphertext: ciphertext(ciphertext_seed),
         }
     }
 
@@ -265,7 +322,7 @@ mod tests {
     fn mutating_a_leaf_changes_the_merkle_root() {
         let original = vec![leaf(0, 10), leaf(1, 20), leaf(2, 30)];
         let mut mutated = original.clone();
-        mutated[1].balance_commitment[0] += 999;
+        mutated[1].balance_ciphertext.c2[0] ^= 1;
 
         assert_ne!(merkle_root(&original), merkle_root(&mutated));
     }
@@ -278,15 +335,22 @@ mod tests {
             prev_state_hash: hash32(3),
             sender_index: 0,
             receiver_index: 1,
-            amount_commitment: compute_commitment(11, &randomness_from_prefix(&[1, 2, 3, 4])),
-            amount_proof: vec![9, 9],
+            amount_ciphertext: ciphertext(11),
+            sender_transfer_proof: vec![9, 9],
+            receiver_transfer_proof: vec![8, 8, 8],
             next_participants: vec![leaf(0, 10), leaf(1, 20)],
-            sender_post_balance_proof: vec![1, 2, 3],
-            proof_format_version: 1,
+            proof_format_version: 4,
         };
         let mut changed = base.clone();
-        changed.amount_commitment[0] += 1;
-
+        changed.amount_ciphertext.c1[0] ^= 1;
         assert_ne!(transition_meta_hash(&base), transition_meta_hash(&changed));
+
+        let mut moved_byte = base.clone();
+        moved_byte.sender_transfer_proof = vec![9, 9, 8];
+        moved_byte.receiver_transfer_proof = vec![8, 8];
+        assert_ne!(
+            transition_meta_hash(&base),
+            transition_meta_hash(&moved_byte)
+        );
     }
 }

@@ -3,7 +3,7 @@ members = [
     "crates/channel-signature",
     "crates/channel-state",
     "crates/channel-types",
-    "crates/proof-adapter",
+    "crates/regev-adapter",
     "crates/sphincsplus-adapter",
 ]
 resolver = "2"
@@ -15,9 +15,11 @@ version = "0.1.0"
 [workspace.dependencies]
 channel-signature = { path = "crates/channel-signature" }
 channel-types = { path = "crates/channel-types" }
-proof-adapter = { path = "crates/proof-adapter" }
-serde = { version = "1", features = ["derive"] }
+p3-field = "0.5.3"
+postcard = { version = "1.1", features = ["alloc", "use-std"] }
+rand = "0.10"
+regev-adapter = { path = "crates/regev-adapter" }
+regev_plonky3 = { git = "https://github.com/leohio/regv-plonky3.git", rev = "3b17b8e341036b4dc5b077c0fe99e6539b7d0a36" }
 sha3 = "0.10"
-sis_amount_stark = { git = "https://github.com/InternetMaximalism/SIS-lattice-private-balance.git", rev = "8eedf2d01cf8b0295bebcb6a330ef79eac6bd95f" }
 sphincsplus-adapter = { path = "crates/sphincsplus-adapter" }
 thiserror = "2"

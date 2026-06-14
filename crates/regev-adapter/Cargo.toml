@@ -1,10 +1,12 @@
 [package]
-name = "proof-adapter"
+name = "regev-adapter"
 edition.workspace = true
 version.workspace = true
 
 [dependencies]
 channel-types.workspace = true
-serde.workspace = true
-sis_amount_stark.workspace = true
+p3-field.workspace = true
+postcard.workspace = true
+rand.workspace = true
+regev_plonky3.workspace = true
 thiserror.workspace = true
