@@ -1,16 +1,24 @@
-# Regev Lattice Payment Channel (`regev-balance` branch)
+# Lattice Payment Channel
 
-This branch is the Regev-encryption variant of the SIS lattice payment
-channel prototype: every hidden balance is a Regev (Ring-LWE) ciphertext
-proven with [`leohio/regv-plonky3`](https://github.com/leohio/regv-plonky3).
-Its **transfer proof** shows, in one STARK instance, that three ciphertexts
-`(before, delta, after)` are well-formed encryptions and that
-`before = after + delta` as n-bit integers — so conservation and
-no-underflow are verifiable by any third party, exactly as the additive
-homomorphism of the SIS commitments provided on `main`. The design delta is
-documented in [docs/regev-design-spec.md](docs/regev-design-spec.md).
+A prototype multi-party payment channel with post-quantum, lattice-based
+private balances and Poseidon SPHINCS+ state signatures. The repository hosts
+two interchangeable balance backends on separate branches:
 
-The current workspace includes:
+- **`main`** — balances are SIS-hash commitments proven with
+  [`InternetMaximalism/SIS-lattice-private-balance`](https://github.com/InternetMaximalism/SIS-lattice-private-balance)
+  (`sis_amount_stark`). Conservation is checked through the additive
+  homomorphism of the commitments.
+- **`regev-balance`** (this branch) — balances are Regev (Ring-LWE)
+  ciphertexts proven with
+  [`leohio/regv-plonky3`](https://github.com/leohio/regv-plonky3). Its
+  **transfer proof** shows, in one STARK instance, that three ciphertexts
+  `(before, delta, after)` are well-formed encryptions and that
+  `before = after + delta` as n-bit integers — so conservation and
+  no-underflow are verifiable by any third party, just as the SIS
+  homomorphism provides on `main`. The design delta is documented in
+  [docs/regev-design-spec.md](docs/regev-design-spec.md).
+
+## Workspace
 
 - `channel-signature`: channel-level state signing and signature verification
 - `channel-types`: shared channel state and hashing types (Regev balance ciphertexts)
@@ -18,10 +26,12 @@ The current workspace includes:
 - `channel-state`: two-phase off-chain transfer construction (propose/accept) and bundle verification
 - `sphincsplus-adapter`: Rust FFI wrapper around the imported Poseidon SPHINCS+ reference code
 
-The upstream proof dependency is pinned to:
+## Dependencies
+
+The balance-proof dependency is pinned to:
 
 - `leohio/regv-plonky3`
-- revision `2e35fe25b1e7638e9b4f341b53eefda5803366cd`
+- revision `377dfc2fbd642f75e6f065c1e546ad1d48fc5d35`
 
 The state-signature dependency is imported as a pinned git submodule:
 
@@ -48,8 +58,16 @@ The current signing path uses Poseidon-based `SPHINCS+-128s` detached signatures
    applies; no range proofs or balance caps are involved, and balances span
    the full `u64` range.
 
+## Build & test
+
+```sh
+cargo build
+cargo test
+```
+
 ## Reference proving cost
 
-From the pinned `regv-plonky3` README (n = 1024): a transfer instance
-proves in ~7.3 ms — cheaper than three separate encryption proofs. A
+From the pinned `regv-plonky3` README (n = 1024, batch of 8): a transfer
+instance (3 ciphertexts + conservation) proves in ~4.5 ms/tx and verifies in
+~3.6 ms/tx, ~90 KB/tx — cheaper than three separate encryption proofs. A
 payment carries two such proofs (sender's and receiver's).
