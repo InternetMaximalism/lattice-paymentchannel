@@ -31,7 +31,7 @@ two interchangeable balance backends on separate branches:
 The balance-proof dependency is pinned to:
 
 - `leohio/regv-plonky3`
-- revision `377dfc2fbd642f75e6f065c1e546ad1d48fc5d35`
+- revision `3b17b8e341036b4dc5b077c0fe99e6539b7d0a36`
 
 The state-signature dependency is imported as a pinned git submodule:
 

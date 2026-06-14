@@ -19,7 +19,7 @@ p3-field = "0.5.3"
 postcard = { version = "1.1", features = ["alloc", "use-std"] }
 rand = "0.10"
 regev-adapter = { path = "crates/regev-adapter" }
-regev_plonky3 = { git = "https://github.com/leohio/regv-plonky3.git", rev = "377dfc2fbd642f75e6f065c1e546ad1d48fc5d35" }
+regev_plonky3 = { git = "https://github.com/leohio/regv-plonky3.git", rev = "3b17b8e341036b4dc5b077c0fe99e6539b7d0a36" }
 sha3 = "0.10"
 sphincsplus-adapter = { path = "crates/sphincsplus-adapter" }
 thiserror = "2"
