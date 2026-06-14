@@ -1,4 +1,4 @@
-# SIS Lattice Payment Channel
+# Lattice Payment Channel
 
 This repository contains a prototype multi-party payment channel built around SIS-based private balance commitments.
 
