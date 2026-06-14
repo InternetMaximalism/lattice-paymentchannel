@@ -1,22 +1,22 @@
 # Lattice Payment Channel
 
 A prototype multi-party payment channel with post-quantum, lattice-based
-private balances and Poseidon SPHINCS+ state signatures. The repository hosts
-two interchangeable balance backends on separate branches:
+private balances and Poseidon SPHINCS+ state signatures.
 
-- **`main`** — balances are SIS-hash commitments proven with
-  [`InternetMaximalism/SIS-lattice-private-balance`](https://github.com/InternetMaximalism/SIS-lattice-private-balance)
-  (`sis_amount_stark`). Conservation is checked through the additive
-  homomorphism of the commitments.
-- **`regev-balance`** (this branch) — balances are Regev (Ring-LWE)
-  ciphertexts proven with
-  [`leohio/regv-plonky3`](https://github.com/leohio/regv-plonky3). Its
-  **transfer proof** shows, in one STARK instance, that three ciphertexts
-  `(before, delta, after)` are well-formed encryptions and that
-  `before = after + delta` as n-bit integers — so conservation and
-  no-underflow are verifiable by any third party, just as the SIS
-  homomorphism provides on `main`. The design delta is documented in
-  [docs/regev-design-spec.md](docs/regev-design-spec.md).
+Balances are Regev (Ring-LWE) ciphertexts proven with
+[`leohio/regv-plonky3`](https://github.com/leohio/regv-plonky3). Its
+**transfer proof** shows, in one STARK instance, that three ciphertexts
+`(before, delta, after)` are well-formed encryptions and that
+`before = after + delta` as n-bit integers — so conservation and
+no-underflow are verifiable by any third party. The design is documented in
+[docs/regev-design-spec.md](docs/regev-design-spec.md).
+
+> An earlier iteration represented balances as SIS-hash commitments
+> (`sis_amount_stark` from
+> [`InternetMaximalism/SIS-lattice-private-balance`](https://github.com/InternetMaximalism/SIS-lattice-private-balance)),
+> relying on the additive homomorphism of the commitments for conservation.
+> That backend has been fully replaced by the Regev ciphertexts described
+> above; see the git history for the original implementation.
 
 ## Workspace
 
